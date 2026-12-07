@@ -1,0 +1,12 @@
+venv/
+__pycache__/
+*.pyc
+dataset_raw/
+dataset_processed/
+sanity_checks/
+*.zip
+*.keras
+*.h5
+*.tflite
+training_log.csv
+test_metrics_report.txt
