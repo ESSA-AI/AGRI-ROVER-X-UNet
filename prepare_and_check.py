@@ -8,7 +8,6 @@ import cv2
 import numpy as np
 import matplotlib.pyplot as plt
 from tqdm import tqdm
-from rembg import remove, new_session
 
 
 def download_and_extract(url, extract_dir="dataset_raw"):
@@ -56,7 +55,60 @@ def detect_class_ids(raw_dir):
     return early_id, late_id
 
 
+def remove_shadow_pixels(img_bgr, leaf_binary, exclude_mask=None, min_shadow_area=450, min_leaf_area=100):
+    """Remove exterior cast shadows and background-tinted regions without altering shadows on the leaf."""
+    bg_mask = (leaf_binary == 0)
+    if not np.any(bg_mask):
+        return leaf_binary
+
+    hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
+    lab = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    v_channel = hsv[..., 2]
+    b, g, r = cv2.split(img_bgr.astype(np.int16))
+    exg = 2 * g - r - b
+    chroma = np.maximum(np.maximum(r, g), b) - np.minimum(np.minimum(r, g), b)
+
+    # Estimate background chromaticity (a*, b*) from rembg's exterior background
+    bg_a = float(np.median(lab[..., 1][bg_mask]))
+    bg_b = float(np.median(lab[..., 2][bg_mask]))
+    ab_dist = np.sqrt((lab[..., 1] - bg_a) ** 2 + (lab[..., 2] - bg_b) ** 2)
+
+    # Neutral cast shadows / background pixels:
+    # 1) Background-tinted low-chroma pixels (catches mid/bright grey background & shadows)
+    bg_like = (ab_dist < 6.5) & (exg < 10) & (chroma <= 18) & (v_channel >= 42)
+    # 2) Pitch-dark neutral cast shadows (catches very dark shadows even on tinted backgrounds)
+    dark_cast = (v_channel < 42) & (exg < 15) & (chroma <= 15)
+
+    search_region = (leaf_binary == 1)
+    if exclude_mask is not None:
+        search_region = search_region & (~(exclude_mask > 0))
+
+    cand = (search_region & (bg_like | dark_cast)).astype(np.uint8)
+
+    # Only drop large neutral regions bordering the exterior background so leaf-surface shadows stay intact
+    bg_dilated = cv2.dilate(bg_mask.astype(np.uint8), np.ones((3, 3), np.uint8), iterations=1) > 0
+    n_shadow, s_labels, s_stats, _ = cv2.connectedComponentsWithStats(cand, connectivity=8)
+    remove_mask = np.zeros_like(leaf_binary, dtype=bool)
+    for lbl in range(1, n_shadow):
+        if s_stats[lbl, cv2.CC_STAT_AREA] >= min_shadow_area:
+            comp = (s_labels == lbl)
+            if np.any(comp & bg_dilated):
+                remove_mask |= comp
+
+    cleaned = np.where(remove_mask, 0, leaf_binary).astype(np.uint8)
+
+    # Drop tiny disconnected shadow-fringe specks
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(cleaned, connectivity=8)
+    for lbl in range(1, num_labels):
+        if stats[lbl, cv2.CC_STAT_AREA] < min_leaf_area:
+            cleaned[labels == lbl] = 0
+
+    return cleaned
+
+
 def build_4class_masks(raw_dir="dataset_raw", out_dir="dataset_processed", img_size=256):
+    from rembg import remove, new_session
+
     early_id, late_id = detect_class_ids(raw_dir)
     print("[3/4] Initializing rembg session for fast leaf extraction...")
     session = new_session("u2net")
@@ -92,9 +144,9 @@ def build_4class_masks(raw_dir="dataset_raw", out_dir="dataset_processed", img_s
 
             img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
             leaf_alpha = remove(img_rgb, session=session, only_mask=True)
-            leaf_binary = (leaf_alpha > 127).astype(np.uint8)
-
+            leaf_binary = (leaf_alpha > 180).astype(np.uint8)
             any_disease = ((rf_mask == early_id) | (rf_mask == late_id)).astype(np.uint8)
+            leaf_binary = remove_shadow_pixels(img_bgr, leaf_binary, exclude_mask=any_disease)
             leaf_binary = np.maximum(leaf_binary, any_disease)
 
             final_mask = np.zeros((img_size, img_size), dtype=np.uint8)

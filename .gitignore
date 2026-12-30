@@ -10,3 +10,5 @@ sanity_checks/
 *.tflite
 training_log.csv
 test_metrics_report.txt
+kt_tuner_results/
+folds/

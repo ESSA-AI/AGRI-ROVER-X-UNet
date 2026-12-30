@@ -1,0 +1,40 @@
+==========================================================================================
+AGRI-ROVER X - Full Test Set Confusion Matrix Report (272 images)
+==========================================================================================
+
+1) Pixel-Level Confusion Matrix (Rows = Ground Truth, Cols = Predicted) [Pixel Counts]:
+GT \ Pred        |    Background |  Healthy Leaf |  Early Blight |   Late Blight
+----------------------------------------------------------------------------------
+Background       |    10,602,526 |       127,090 |         4,126 |         1,460
+Healthy Leaf     |       167,151 |     5,957,214 |        72,782 |        62,432
+Early Blight     |         5,436 |        66,681 |       311,306 |        12,852
+Late Blight      |         3,428 |        33,996 |         3,633 |       393,679
+
+2) Pixel-Level Confusion Matrix [Row-Normalized %]:
+GT \ Pred        |    Background |  Healthy Leaf |  Early Blight |   Late Blight
+----------------------------------------------------------------------------------
+Background       |        98.76% |         1.18% |         0.04% |         0.01%
+Healthy Leaf     |         2.67% |        95.17% |         1.16% |         1.00%
+Early Blight     |         1.37% |        16.83% |        78.56% |         3.24%
+Late Blight      |         0.79% |         7.82% |         0.84% |        90.56%
+
+3) Image-Level Diagnosis Confusion Matrix (Rows = Ground Truth, Cols = Predicted):
+GT \ Pred        |       Healthy |  Early Blight |   Late Blight
+------------------------------------------------------------------
+Healthy          |            78 |             0 |             0
+Early Blight     |             0 |           100 |             2
+Late Blight      |             0 |             0 |            92
+Image-Level Accuracy: 270/272 (99.26%)
+
+4) Per-Class Pixel Segmentation Metrics (Full Test Set):
+Class Name         |        IoU |   F1-Score |  Precision |     Recall
+------------------------------------------------------------------------------
+Background         |     0.9717 |     0.9857 |     0.9837 |     0.9876
+Healthy Leaf       |     0.9183 |     0.9574 |     0.9632 |     0.9517
+early_blight       |     0.6529 |     0.7900 |     0.7945 |     0.7856
+late_blight        |     0.7697 |     0.8699 |     0.8369 |     0.9056
+------------------------------------------------------------------------------
+Mean (Diseases)    |     0.7113 |     0.8299 |     0.8157 |     0.8456
+Mean (All Leaf)    |     0.7803 |     0.8724 |     0.8648 |     0.8809
+Overall Pixel Accuracy (4 classes): 96.85%
+==========================================================================================
