@@ -15,13 +15,14 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import tensorflow as tf
-from sklearn.model_selection import StratifiedKFold
+from sklearn.model_selection import StratifiedGroupKFold, StratifiedKFold
 from tensorflow.keras import callbacks, layers, models
 
 
 IMG_SIZE = 256
 NUM_CLASSES = 4  # 0: Background, 1: Healthy, 2: early_blight, 3: late_blight
 CLASS_NAMES = {
+    0: "Background",
     1: "Healthy Leaf",
     2: "early_blight",
     3: "late_blight",
@@ -85,6 +86,8 @@ def compute_stratification_labels(pairs):
     labels = []
     for _, msk_p in pairs:
         msk = cv2.imread(msk_p, cv2.IMREAD_GRAYSCALE)
+        if msk is None:
+            raise FileNotFoundError(f"Failed to read mask: '{msk_p}'")
         early_px = int((msk == 2).sum())
         late_px = int((msk == 3).sum())
         if early_px == 0 and late_px == 0:
@@ -133,8 +136,13 @@ class LeafSegmentationSequence(tf.keras.utils.Sequence):
 
         for i, j in enumerate(batch_idx):
             img_p, msk_p = self.pairs[j]
-            img = cv2.cvtColor(cv2.imread(img_p), cv2.COLOR_BGR2RGB)
+            raw_img = cv2.imread(img_p)
+            if raw_img is None:
+                raise FileNotFoundError(f"Failed to read image: '{img_p}'")
             msk = cv2.imread(msk_p, cv2.IMREAD_GRAYSCALE)
+            if msk is None:
+                raise FileNotFoundError(f"Failed to read mask: '{msk_p}'")
+            img = cv2.cvtColor(raw_img, cv2.COLOR_BGR2RGB)
 
             if self.transforms is not None:
                 augmented = self.transforms(image=img, mask=msk)
@@ -236,46 +244,80 @@ def make_combined_loss(dice_weight=1.0, disease_class_weight=2.0):
     return combined_loss
 
 
-def _disease_tp_fp_fn(y_true, y_pred):
-    y_true_oh = tf.one_hot(tf.cast(y_true, tf.int32), depth=NUM_CLASSES, dtype=tf.float32)
-    y_pred_cls = tf.one_hot(tf.argmax(y_pred, axis=-1), depth=NUM_CLASSES, dtype=tf.float32)
+class DiseaseSegmentationMetric(tf.keras.metrics.Metric):
+    """Epoch-level stateful macro-averaged disease metric over classes 2 and 3.
 
-    tps, fps, fns = [], [], []
-    for cls_id in [2, 3]:
-        yt = y_true_oh[..., cls_id]
-        yp = y_pred_cls[..., cls_id]
-        tps.append(tf.reduce_sum(yt * yp))
-        fps.append(tf.reduce_sum((1.0 - yt) * yp))
-        fns.append(tf.reduce_sum(yt * (1.0 - yp)))
-    return tps, fps, fns
+    Accumulates pixel-level TP, FP, and FN across the entire epoch before
+    computing IoU, F1, Precision, or Recall.
+    """
 
+    VALID_KINDS = ("iou", "f1", "precision", "recall")
 
-def disease_iou(y_true, y_pred):
-    smooth = 1e-6
-    tps, fps, fns = _disease_tp_fp_fn(y_true, y_pred)
-    ious = [(tp + smooth) / (tp + fp + fn + smooth) for tp, fp, fn in zip(tps, fps, fns)]
-    return tf.add_n(ious) / 2.0
+    def __init__(self, kind="f1", name=None, eps=1e-7, **kwargs):
+        if kind not in self.VALID_KINDS:
+            raise ValueError(f"Unsupported metric kind '{kind}'. Expected one of {self.VALID_KINDS}.")
+        super().__init__(name=name or f"disease_{kind}", **kwargs)
+        self.kind = kind
+        self.eps = float(eps)
+        self.tp = self.add_weight(name="tp", shape=(2,), initializer="zeros", dtype=tf.float64)
+        self.fp = self.add_weight(name="fp", shape=(2,), initializer="zeros", dtype=tf.float64)
+        self.fn = self.add_weight(name="fn", shape=(2,), initializer="zeros", dtype=tf.float64)
 
+    def update_state(self, y_true, y_pred, sample_weight=None):
+        y_true_cls = tf.cast(y_true, tf.int32)
+        if y_true_cls.shape.rank == 4:
+            y_true_cls = tf.squeeze(y_true_cls, axis=-1)
+        y_pred_cls = tf.cast(tf.argmax(y_pred, axis=-1), tf.int32)
 
-def disease_f1(y_true, y_pred):
-    smooth = 1e-6
-    tps, fps, fns = _disease_tp_fp_fn(y_true, y_pred)
-    f1s = [(2.0 * tp + smooth) / (2.0 * tp + fp + fn + smooth) for tp, fp, fn in zip(tps, fps, fns)]
-    return tf.add_n(f1s) / 2.0
+        tp_vals, fp_vals, fn_vals = [], [], []
+        for cls_id in (2, 3):
+            yt = tf.equal(y_true_cls, cls_id)
+            yp = tf.equal(y_pred_cls, cls_id)
+            tp_f = tf.cast(tf.logical_and(yt, yp), tf.float64)
+            fp_f = tf.cast(tf.logical_and(tf.logical_not(yt), yp), tf.float64)
+            fn_f = tf.cast(tf.logical_and(yt, tf.logical_not(yp)), tf.float64)
 
+            if sample_weight is not None:
+                sw = tf.cast(sample_weight, tf.float64)
+                if sw.shape.rank is not None and tp_f.shape.rank is not None and sw.shape.rank < tp_f.shape.rank:
+                    for _ in range(tp_f.shape.rank - sw.shape.rank):
+                        sw = tf.expand_dims(sw, axis=-1)
+                tp_f = tp_f * sw
+                fp_f = fp_f * sw
+                fn_f = fn_f * sw
 
-def disease_precision(y_true, y_pred):
-    smooth = 1e-6
-    tps, fps, _ = _disease_tp_fp_fn(y_true, y_pred)
-    precs = [(tp + smooth) / (tp + fp + smooth) for tp, fp in zip(tps, fps)]
-    return tf.add_n(precs) / 2.0
+            tp_vals.append(tf.reduce_sum(tp_f))
+            fp_vals.append(tf.reduce_sum(fp_f))
+            fn_vals.append(tf.reduce_sum(fn_f))
 
+        self.tp.assign_add(tf.stack(tp_vals))
+        self.fp.assign_add(tf.stack(fp_vals))
+        self.fn.assign_add(tf.stack(fn_vals))
 
-def disease_recall(y_true, y_pred):
-    smooth = 1e-6
-    tps, _, fns = _disease_tp_fp_fn(y_true, y_pred)
-    recs = [(tp + smooth) / (tp + fn + smooth) for tp, fn in zip(tps, fns)]
-    return tf.add_n(recs) / 2.0
+    def result(self):
+        eps = tf.constant(self.eps, dtype=tf.float64)
+        if self.kind == "iou":
+            per_cls = self.tp / (self.tp + self.fp + self.fn + eps)
+        elif self.kind == "f1":
+            per_cls = (2.0 * self.tp) / (2.0 * self.tp + self.fp + self.fn + eps)
+        elif self.kind == "precision":
+            per_cls = self.tp / (self.tp + self.fp + eps)
+        else:
+            per_cls = self.tp / (self.tp + self.fn + eps)
+        return tf.cast(tf.reduce_mean(per_cls), tf.float32)
+
+    def reset_state(self):
+        self.tp.assign(tf.zeros((2,), dtype=tf.float64))
+        self.fp.assign(tf.zeros((2,), dtype=tf.float64))
+        self.fn.assign(tf.zeros((2,), dtype=tf.float64))
+
+    def get_config(self):
+        config = super().get_config()
+        config.update({
+            "kind": self.kind,
+            "eps": self.eps,
+        })
+        return config
 
 
 def build_and_compile_unet(params):
@@ -310,7 +352,12 @@ def build_and_compile_unet(params):
     model.compile(
         optimizer=optimizer,
         loss=loss_fn,
-        metrics=[disease_iou, disease_f1, disease_precision, disease_recall],
+        metrics=[
+            DiseaseSegmentationMetric(kind="iou", name="disease_iou"),
+            DiseaseSegmentationMetric(kind="f1", name="disease_f1"),
+            DiseaseSegmentationMetric(kind="precision", name="disease_precision"),
+            DiseaseSegmentationMetric(kind="recall", name="disease_recall"),
+        ],
     )
     return model
 
@@ -659,7 +706,7 @@ def save_cv_summary_curves(all_fold_dfs, out_png):
     plt.close(fig)
 
 
-def format_metrics_table(title, tp, fp, fn):
+def format_metrics_table(title, tp, fp, fn, total_correct=None, total_pixels=None):
     eps = 1e-7
     lines = []
     header = "=" * 78
@@ -670,7 +717,7 @@ def format_metrics_table(title, tp, fp, fn):
     lines.append("-" * 78)
 
     metrics_per_cls = {}
-    for c in [1, 2, 3]:
+    for c in [0, 1, 2, 3]:
         iou = tp[c] / (tp[c] + fp[c] + fn[c] + eps)
         f1 = (2 * tp[c]) / (2 * tp[c] + fp[c] + fn[c] + eps)
         prec = tp[c] / (tp[c] + fp[c] + eps)
@@ -690,6 +737,13 @@ def format_metrics_table(title, tp, fp, fn):
     all_prec = float(np.mean([metrics_per_cls[c][2] for c in [1, 2, 3]]))
     all_rec = float(np.mean([metrics_per_cls[c][3] for c in [1, 2, 3]]))
     lines.append(f"{'Mean (All Leaf)':<18} | {all_iou:>10.4f} | {all_f1:>10.4f} | {all_prec:>10.4f} | {all_rec:>10.4f}")
+
+    if total_correct is None:
+        total_correct = sum(tp[c] for c in [0, 1, 2, 3])
+    if total_pixels is None:
+        total_pixels = sum(tp[c] + fn[c] for c in [0, 1, 2, 3])
+    overall_acc = 100.0 * total_correct / max(total_pixels, 1)
+    lines.append(f"Overall Pixel Accuracy (4 classes): {overall_acc:.2f}%")
     lines.append(header)
 
     summary = {
@@ -699,28 +753,35 @@ def format_metrics_table(title, tp, fp, fn):
         "disease_recall": d_rec,
         "all_leaf_iou": all_iou,
         "all_leaf_f1": all_f1,
+        "overall_pixel_accuracy": overall_acc,
     }
     return "\n".join(lines), summary
 
 
 def evaluate_full_metrics(model, test_gen, title="AGRI-ROVER X - U-Net Final Test Set Evaluation Report", report_path=None):
-    tp = {c: 0 for c in [1, 2, 3]}
-    fp = {c: 0 for c in [1, 2, 3]}
-    fn = {c: 0 for c in [1, 2, 3]}
+    tp = {c: 0 for c in [0, 1, 2, 3]}
+    fp = {c: 0 for c in [0, 1, 2, 3]}
+    fn = {c: 0 for c in [0, 1, 2, 3]}
+    total_correct = 0
+    total_pixels = 0
 
     for i in range(len(test_gen)):
         imgs, msks = test_gen[i]
         preds = model.predict(imgs, verbose=0)
         pred_cls = np.argmax(preds, axis=-1)
+        total_correct += int((pred_cls == msks).sum())
+        total_pixels += int(msks.size)
 
-        for c in [1, 2, 3]:
+        for c in [0, 1, 2, 3]:
             yt = (msks == c)
             yp = (pred_cls == c)
             tp[c] += int(np.logical_and(yt, yp).sum())
             fp[c] += int(np.logical_and(~yt, yp).sum())
             fn[c] += int(np.logical_and(yt, ~yp).sum())
 
-    report_text, summary = format_metrics_table(title, tp, fp, fn)
+    report_text, summary = format_metrics_table(
+        title, tp, fp, fn, total_correct=total_correct, total_pixels=total_pixels
+    )
     if report_path:
         with open(report_path, "w", encoding="utf-8") as f:
             f.write(report_text + "\n")
@@ -728,9 +789,11 @@ def evaluate_full_metrics(model, test_gen, title="AGRI-ROVER X - U-Net Final Tes
 
 
 def evaluate_ensemble_metrics(ckpt_paths, best_params, test_gen, title="AGRI-ROVER X - 5-Fold Ensemble Test Set Report"):
-    tp = {c: 0 for c in [1, 2, 3]}
-    fp = {c: 0 for c in [1, 2, 3]}
-    fn = {c: 0 for c in [1, 2, 3]}
+    tp = {c: 0 for c in [0, 1, 2, 3]}
+    fp = {c: 0 for c in [0, 1, 2, 3]}
+    fn = {c: 0 for c in [0, 1, 2, 3]}
+    total_correct = 0
+    total_pixels = 0
 
     n_batches = len(test_gen)
     batch_prob_sums = []
@@ -752,14 +815,18 @@ def evaluate_ensemble_metrics(ckpt_paths, best_params, test_gen, title="AGRI-ROV
 
     for prob_sum, msks in zip(batch_prob_sums, batch_masks):
         pred_cls = np.argmax(prob_sum / float(len(ckpt_paths)), axis=-1)
-        for c in [1, 2, 3]:
+        total_correct += int((pred_cls == msks).sum())
+        total_pixels += int(msks.size)
+        for c in [0, 1, 2, 3]:
             yt = (msks == c)
             yp = (pred_cls == c)
             tp[c] += int(np.logical_and(yt, yp).sum())
             fp[c] += int(np.logical_and(~yt, yp).sum())
             fn[c] += int(np.logical_and(yt, ~yp).sum())
 
-    return format_metrics_table(title, tp, fp, fn)
+    return format_metrics_table(
+        title, tp, fp, fn, total_correct=total_correct, total_pixels=total_pixels
+    )
 
 
 def parse_args():
@@ -778,7 +845,7 @@ def parse_args():
     parser.add_argument("--overwrite-tuner", action="store_true", help="Restart Keras Tuner from trial 0")
     parser.add_argument("--tuner-only", action="store_true", help="Run Phase 1 (Keras Tuner) only and save best_hyperparameters.json")
     parser.add_argument("--skip-tuner", action="store_true", help="Load best_hyperparameters.json instead of running Keras Tuner")
-    parser.add_argument("--lock-full-arch", action="store_true", help="Fix base_filters=64 for PyTorch mirror compatibility")
+    parser.add_argument("--lock-full-arch", action="store_true", help="Fix base_filters=64 (full-capacity U-Net)")
     parser.add_argument("--mixed-precision", action="store_true", help="Enable mixed_float16 training")
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     return parser.parse_args()
@@ -816,8 +883,28 @@ def main():
     dist_str = ", ".join(f"{label_names.get(int(u), u)}={int(c)}" for u, c in zip(unique, counts))
     print(f"CV pool stratification counts: {dist_str}")
 
-    skf = StratifiedKFold(n_splits=args.k_folds, shuffle=True, random_state=args.seed)
-    splits = list(skf.split(np.arange(len(cv_pairs)), strat_labels))
+    groups = [os.path.basename(p).split(".rf.")[0] for p, _ in cv_pairs]
+    _, grp_counts = np.unique(groups, return_counts=True)
+    duplicate_base_id_count = int((grp_counts > 1).sum())
+    duplicate_extra_count = int(len(cv_pairs) - len(grp_counts))
+
+    if duplicate_base_id_count > 0:
+        splitter_name = "StratifiedGroupKFold"
+        splitter = StratifiedGroupKFold(n_splits=args.k_folds, shuffle=True, random_state=args.seed)
+        splits = list(splitter.split(np.arange(len(cv_pairs)), strat_labels, groups=groups))
+        print(
+            f"Detected {duplicate_base_id_count} duplicate base IDs "
+            f"({duplicate_extra_count} extra copies) in CV pool. "
+            f"Using {splitter_name} to keep augmented copies of each leaf in the same fold."
+        )
+    else:
+        splitter_name = "StratifiedKFold"
+        splitter = StratifiedKFold(n_splits=args.k_folds, shuffle=True, random_state=args.seed)
+        splits = list(splitter.split(np.arange(len(cv_pairs)), strat_labels))
+        print(
+            f"No duplicate base IDs found in CV pool ({len(grp_counts)} unique base IDs). "
+            f"Using {splitter_name}."
+        )
 
     # PHASE 1: Keras Tuner on Fold 1 split
     if args.skip_tuner:
@@ -996,6 +1083,11 @@ def main():
     master_lines.append("AGRI-ROVER X - U-Net COMPLETE TRAINING REPORT (Keras Tuner + 5-Fold CV + Per-Epoch Metrics)")
     master_lines.append(hdr)
     master_lines.append(f"Dataset Pool (train+valid): {len(cv_pairs)} images | Held-out Test: {len(test_pairs)} images")
+    master_lines.append(
+        f"CV Splitter:                {splitter_name} | "
+        f"Duplicate Base IDs in CV Pool: {duplicate_base_id_count} "
+        f"({duplicate_extra_count} extra copies)"
+    )
     master_lines.append(f"Stratification:             {dist_str}")
     master_lines.append(
         f"Config:                     K={args.k_folds} | Epochs={args.epochs} | "
@@ -1024,10 +1116,29 @@ def main():
     master_lines.append("=" * 118)
     master_lines.append(df_sum.to_string(index=False, float_format=lambda v: f"{v:.4f}"))
     master_lines.append("-" * 118)
-    for col in ["best_val_disease_f1", "best_val_disease_iou", "best_val_disease_precision", "best_val_disease_recall", "best_val_loss"]:
+    summary_cols = [
+        "best_val_disease_f1",
+        "best_val_disease_iou",
+        "best_val_disease_precision",
+        "best_val_disease_recall",
+        "best_val_loss",
+    ]
+    for col in summary_cols:
         mean_v = float(df_sum[col].mean())
         std_v = float(df_sum[col].std(ddof=1)) if len(df_sum) > 1 else 0.0
         master_lines.append(f"  {col:<28}: {mean_v:.4f} +/- {std_v:.4f}")
+
+    df_folds_2_plus = df_sum[df_sum["fold"] >= 2]
+    if not df_folds_2_plus.empty:
+        fold_range = f"Folds 2-{int(df_sum['fold'].max())}" if len(df_folds_2_plus) > 1 else "Fold 2"
+        master_lines.append("-" * 118)
+        master_lines.append(
+            f"Summary across {fold_range} only (excluding Fold 1 used by Keras Tuner):"
+        )
+        for col in summary_cols:
+            mean_v = float(df_folds_2_plus[col].mean())
+            std_v = float(df_folds_2_plus[col].std(ddof=1)) if len(df_folds_2_plus) > 1 else 0.0
+            master_lines.append(f"  {col:<28}: {mean_v:.4f} +/- {std_v:.4f}")
     master_lines.append("=" * 118)
     master_lines.append("")
 

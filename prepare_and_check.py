@@ -1,13 +1,100 @@
 import os
 import csv
 import glob
+import hashlib
 import zipfile
 import argparse
+from collections import defaultdict
 import requests
 import cv2
 import numpy as np
 import matplotlib.pyplot as plt
 from tqdm import tqdm
+
+
+VALID_IMAGE_EXTS = {".jpg", ".jpeg", ".png"}
+
+
+def _list_raw_images(split_src):
+    if not os.path.isdir(split_src):
+        return []
+    return sorted(
+        os.path.join(split_src, fname)
+        for fname in os.listdir(split_src)
+        if os.path.isfile(os.path.join(split_src, fname))
+        and os.path.splitext(fname)[1].lower() in VALID_IMAGE_EXTS
+        and not fname.lower().endswith("_mask.png")
+    )
+
+
+def _file_md5(path, chunk_size=65536):
+    digest = hashlib.md5()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(chunk_size)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def check_data_leakage(raw_dir="dataset_raw"):
+    """Inspect raw splits for cross-split base ID overlap, MD5 duplicates, and train+valid repeats."""
+    print("[2.5/4] Running data-leakage audit on raw dataset splits...")
+    splits = ["train", "valid", "test"]
+    split_base_ids = {}
+    base_id_to_splits = defaultdict(set)
+    md5_to_splits = defaultdict(set)
+    train_valid_base_counts = defaultdict(int)
+
+    for split in splits:
+        split_src = os.path.join(raw_dir, split)
+        img_paths = _list_raw_images(split_src)
+        ids = set()
+        for img_path in img_paths:
+            base_id = os.path.basename(img_path).split(".rf.")[0]
+            ids.add(base_id)
+            base_id_to_splits[base_id].add(split)
+            md5_to_splits[_file_md5(img_path)].add(split)
+            if split in ("train", "valid"):
+                train_valid_base_counts[base_id] += 1
+        split_base_ids[split] = ids
+        print(f"  Split '{split}': {len(img_paths)} raw images, {len(ids)} unique base IDs")
+
+    cross_split_base_ids = sorted(bid for bid, sset in base_id_to_splits.items() if len(sset) > 1)
+    cross_split_md5s = sorted(h for h, sset in md5_to_splits.items() if len(sset) > 1)
+    train_valid_repeated_ids = sorted(bid for bid, cnt in train_valid_base_counts.items() if cnt > 1)
+    train_valid_extra_copies = sum(cnt - 1 for cnt in train_valid_base_counts.values() if cnt > 1)
+
+    print(f"  (a) Cross-split base IDs:                    {len(cross_split_base_ids)}")
+    print(f"  (b) Cross-split identical files (MD5):       {len(cross_split_md5s)}")
+    print(
+        f"  (c) Repeated base IDs within train + valid:  {len(train_valid_repeated_ids)} "
+        f"({train_valid_extra_copies} extra copies)"
+    )
+
+    if cross_split_base_ids:
+        print(
+            f"  [WARNING] Detected {len(cross_split_base_ids)} base ID(s) appearing across multiple splits! "
+            f"Examples: {cross_split_base_ids[:5]}"
+        )
+    if cross_split_md5s:
+        print(
+            f"  [WARNING] Detected {len(cross_split_md5s)} byte-identical image file(s) (MD5) shared across splits!"
+        )
+    if train_valid_repeated_ids:
+        print(
+            f"  [WARNING] Detected {len(train_valid_repeated_ids)} repeated base ID(s) inside train + valid "
+            f"(possible pre-augmented duplicates). Ensure StratifiedGroupKFold is used during CV. "
+            f"Examples: {train_valid_repeated_ids[:5]}"
+        )
+
+    return {
+        "cross_split_base_ids": cross_split_base_ids,
+        "cross_split_md5s": cross_split_md5s,
+        "train_valid_repeated_ids": train_valid_repeated_ids,
+        "train_valid_extra_copies": train_valid_extra_copies,
+    }
 
 
 def download_and_extract(url, extract_dir="dataset_raw"):
@@ -124,8 +211,7 @@ def build_4class_masks(raw_dir="dataset_raw", out_dir="dataset_processed", img_s
         os.makedirs(img_out, exist_ok=True)
         os.makedirs(msk_out, exist_ok=True)
 
-        image_paths = sorted(glob.glob(os.path.join(split_src, "*.jpg")) +
-                             glob.glob(os.path.join(split_src, "*.png")))
+        image_paths = _list_raw_images(split_src)
 
         print(f"Processing split '{split}' ({len(image_paths)} images)...")
         for img_path in tqdm(image_paths):
@@ -139,7 +225,7 @@ def build_4class_masks(raw_dir="dataset_raw", out_dir="dataset_processed", img_s
             if img_bgr is None or rf_mask is None:
                 continue
 
-            img_bgr = cv2.resize(img_bgr, (img_size, img_size), interpolation=cv2.INTER_LINEAR)
+            img_bgr = cv2.resize(img_bgr, (img_size, img_size), interpolation=cv2.INTER_AREA)
             rf_mask = cv2.resize(rf_mask, (img_size, img_size), interpolation=cv2.INTER_NEAREST)
 
             img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
@@ -159,14 +245,65 @@ def build_4class_masks(raw_dir="dataset_raw", out_dir="dataset_processed", img_s
 
 
 def run_sanity_check(out_dir="dataset_processed", check_dir="sanity_checks", num_samples=6):
-    print("[4/4] Generating visual sanity checks...")
+    print("[4/4] Generating visual sanity checks and inspecting all processed splits...")
     os.makedirs(check_dir, exist_ok=True)
-    img_paths = sorted(glob.glob(os.path.join(out_dir, "train", "images", "*.png")))
-    if not img_paths:
+    allowed_values = {0, 1, 2, 3}
+    class_labels = {0: "Background", 1: "Healthy", 2: "early_blight", 3: "late_blight"}
+    splits = ["train", "valid", "test"]
+    found_any = False
+    sample_split = None
+    sample_img_paths = []
+
+    for split in splits:
+        img_paths = sorted(glob.glob(os.path.join(out_dir, split, "images", "*.png")))
+        if not img_paths:
+            continue
+        found_any = True
+        if sample_split is None:
+            sample_split = split
+            sample_img_paths = img_paths
+
+        empty_masks = 0
+        split_unique = set()
+        class_pixel_counts = defaultdict(int)
+        total_pixels = 0
+        checked_images = 0
+
+        for img_p in img_paths:
+            name = os.path.basename(img_p)
+            msk_p = os.path.join(out_dir, split, "masks", name)
+            mask = cv2.imread(msk_p, cv2.IMREAD_GRAYSCALE)
+            if mask is None:
+                print(f"  [WARNING] Split '{split}': failed to read mask '{msk_p}'")
+                continue
+            checked_images += 1
+            n_leaf = int(((mask == 1) | (mask == 2) | (mask == 3)).sum())
+            if n_leaf == 0:
+                empty_masks += 1
+
+            vals, cnts = np.unique(mask, return_counts=True)
+            for v, c in zip(vals.tolist(), cnts.tolist()):
+                split_unique.add(int(v))
+                class_pixel_counts[int(v)] += int(c)
+            total_pixels += int(mask.size)
+
+        print(f"  Split '{split}': {checked_images}/{len(img_paths)} masks checked | empty masks (n_leaf==0): {empty_masks}")
+        print(f"    Unique pixel values: {sorted(split_unique)}")
+        unexpected = sorted(split_unique - allowed_values)
+        if unexpected:
+            print(f"    [WARNING] Unexpected pixel values outside {{0, 1, 2, 3}}: {unexpected}")
+        if total_pixels > 0:
+            dist_parts = []
+            for cls_id in (0, 1, 2, 3):
+                pct = 100.0 * class_pixel_counts.get(cls_id, 0) / total_pixels
+                dist_parts.append(f"{cls_id}:{class_labels[cls_id]}={pct:.2f}%")
+            print(f"    Pixel distribution:  " + " | ".join(dist_parts))
+
+    if not found_any:
         print("No processed images found for sanity check!")
         return
 
-    indices = np.linspace(0, len(img_paths) - 1, min(num_samples, len(img_paths)), dtype=int)
+    indices = np.linspace(0, len(sample_img_paths) - 1, min(num_samples, len(sample_img_paths)), dtype=int)
     palette = np.array([
         [0, 0, 0],
         [46, 204, 113],
@@ -174,15 +311,16 @@ def run_sanity_check(out_dir="dataset_processed", check_dir="sanity_checks", num
         [231, 76, 60]
     ], dtype=np.uint8)
 
-    all_unique = set()
     for idx_i, idx in enumerate(indices):
-        img_p = img_paths[idx]
+        img_p = sample_img_paths[idx]
         name = os.path.basename(img_p)
-        msk_p = os.path.join(out_dir, "train", "masks", name)
+        msk_p = os.path.join(out_dir, sample_split, "masks", name)
 
-        img_rgb = cv2.cvtColor(cv2.imread(img_p), cv2.COLOR_BGR2RGB)
+        img_bgr = cv2.imread(img_p)
         mask = cv2.imread(msk_p, cv2.IMREAD_GRAYSCALE)
-        all_unique.update(np.unique(mask).tolist())
+        if img_bgr is None or mask is None:
+            continue
+        img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
 
         color_mask = palette[mask]
         overlay = cv2.addWeighted(img_rgb, 0.6, color_mask, 0.4, 0)
@@ -201,8 +339,7 @@ def run_sanity_check(out_dir="dataset_processed", check_dir="sanity_checks", num
         plt.savefig(os.path.join(check_dir, f"check_{idx_i+1}_{name}"), dpi=150)
         plt.close(fig)
 
-    print(f"Sanity check complete! Verified unique pixel classes: {sorted(list(all_unique))}")
-    print(f"Open '{check_dir}/' to visually inspect the 6 sample images before training.")
+    print(f"Sanity check complete! Open '{check_dir}/' to visually inspect sample images from '{sample_split}' before training.")
 
 
 if __name__ == "__main__":
@@ -211,5 +348,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     download_and_extract(args.url)
+    check_data_leakage()
     build_4class_masks()
     run_sanity_check()
